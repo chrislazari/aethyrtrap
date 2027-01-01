@@ -1,0 +1,175 @@
+loki.source.file "cowrie" {
+  targets = [{
+    __path__ = "/spool/log/cowrie/cowrie.json",
+    job = "cowrie",
+    protocol = "ssh",
+    environment = "pilot",
+    sensor_id = sys.env("SENSOR_ID"),
+  }]
+  file_match {
+    enabled = true
+    sync_period = "2s"
+  }
+  forward_to = [loki.process.cowrie.receiver]
+}
+
+loki.process "cowrie" {
+  forward_to = [loki.write.local.receiver]
+  stage.drop {
+    longer_than = "32KB"
+    drop_counter_reason = "raw_line_too_long"
+  }
+  stage.json {
+    drop_malformed = true
+    expressions = {
+      event_type = "eventid",
+      event_time = "timestamp",
+      session = "session",
+      source = "src_ip",
+      command_input = "input",
+      username = "username",
+      version = "version",
+      url = "url",
+      destfile = "destfile",
+      filename = "filename",
+      hassh = "hassh",
+      sha256 = "shasum",
+      src_port = "src_port",
+      dst_port = "dst_port",
+    }
+  }
+  stage.template {
+    source = "raw"
+    // Each event type can carry at most one attacker-controlled text field.
+    template = "{{ $e := printf `%v` .event_type }}{{ $v := `` }}" +
+      "{{ if eq $e `cowrie.command.input` }}{{ $v = .command_input }}" +
+      "{{ else if regexMatch `^cowrie[.]login[.]` $e }}{{ $v = .username }}" +
+      "{{ else if eq $e `cowrie.client.version` }}{{ $v = .version }}" +
+      "{{ else if eq $e `cowrie.session.file_upload` }}{{ $v = .filename }}" +
+      "{{ else if regexMatch `^cowrie[.]session[.]file_download` $e }}{{ $v = or .url .destfile }}{{ end }}" +
+      "{{ if kindIs `string` $v }}{{ $v }}{{ end }}"
+  }
+  stage.template {
+    source = "text"
+    // Redact recognisable credentials before capping commands at 4096 bytes and other text at 512.
+    // Escaping can grow a line sixfold, so the second cap stays below Loki's 16 KB line limit.
+    template = "{{ $e := printf `%v` .event_type }}{{ $text := or .raw `` }}{{ $cut := gt (len $text) 12288 }}{{ $text = trunc 12288 $text }}" +
+      "{{ $text = regexReplaceAll `(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)` $text `[REDACTED PRIVATE KEY]` }}" +
+      "{{ $text = regexReplaceAll `(?i)\\b(authorization[ \\t]*:[ \\t]*(?:bearer|basic)[ \\t]+)[^\\s\\x22\\x27;]+` $text `${1}[REDACTED]` }}" +
+      "{{ $text = regexReplaceAll `(?i)([a-z][a-z0-9+.-]*://)[^\\s/@\\x22\\x27]+:[^\\s/@\\x22\\x27]+@` $text `${1}[REDACTED]@` }}" +
+      "{{ $text = regexReplaceAll `(?i)(\\b(?:[a-z0-9_-]*[_-])?(?:pass(?:word|wd)?|pwd|token|secret|api[_-]?key|access[_-]?key)(?:[_-](?:id|key|token|value))?(?:[ \\t]*=[ \\t]*|[ \\t]*:[ \\t]+)|--(?:password|passwd|secret|token|api-key|access-key|user|proxy-user)(?:=|[ \\t]+))(?:\\x22(?:[^\\x22\\\\]|\\\\.)*(?:\\x22|$)|\\x27[^\\x27]*(?:\\x27|$)|(?:[^\\s;&|\\x22\\x27<>\\\\]|\\\\.)+)` $text `${1}[REDACTED]` }}" +
+      "{{ $text = regexReplaceAll `(?i)(\\b(?:curl|wget)\\b[^;|\\r\\n]*?[ \\t]-u[ \\t]+)(?:\\x22[^\\x22]*(?:\\x22|$)|\\x27[^\\x27]*(?:\\x27|$)|[^\\s;&|<>]+)` $text `${1}[REDACTED]` }}" +
+      "{{ $text = regexReplaceAll `\\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[A-Z0-9]{16}|sk_(?:live|test)_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{10,})\\b` $text `[REDACTED]` }}" +
+      "{{ $text = regexReplaceAll `(?i)([\\x22\\x27](?:password|passwd|secret|token|api[_-]?key|access[_-]?token)[\\x22\\x27]\\s*:\\s*)(?:\\x22(?:[^\\x22\\\\]|\\\\.)*(?:\\x22|$)|\\x27[^\\x27]*(?:\\x27|$)|(?:[^\\s;&|\\x22\\x27<>\\\\]|\\\\.)+)` $text `${1}\"[REDACTED]\"` }}" +
+      "{{ $text = regexReplaceAll `(?i)(\\b(?:sshpass|mysql|mariadb|docker[ \\t]+login)\\b[^;|\\r\\n]*?[ \\t]-p[ \\t]*)(?:\\x22(?:[^\\x22\\\\]|\\\\.)*(?:\\x22|$)|\\x27[^\\x27]*(?:\\x27|$)|(?:[^\\s;&|\\x22\\x27<>\\\\]|\\\\.)+)` $text `${1}[REDACTED]` }}" +
+      "{{ if regexMatch `^cowrie[.]session[.]file_download` $e }}{{ $text = regexReplaceAll `(?i)^http` $text `hxxp` }}{{ end }}" +
+      "{{ $max := 512 }}{{ if eq $e `cowrie.command.input` }}{{ $max = 4096 }}{{ end }}" +
+      "{{ if gt (len $text) $max }}{{ $cut = true }}{{ $text = trunc $max $text }}{{ end }}" +
+      "{{ if gt (len (toJson $text)) 14000 }}{{ $cut = true }}{{ $text = trunc 2000 $text }}{{ end }}" +
+      "{{ if $cut }}{{ regexReplaceAll `[\\x{FFFD}]+$` $text `` }}\u2026[truncated]{{ else }}{{ $text }}{{ end }}"
+  }
+  stage.template {
+    source = "safe"
+    // Rebuild an allowlisted envelope. Passwords are never read from the source event.
+    template = "{{ $e := printf `%v` .event_type }}{{ if and (regexMatch `^cowrie[.](session[.](connect|closed|file_upload|file_download([.]failed)?)|client[.](version|kex)|login[.](success|failed)|command[.]input)$` $e) (regexMatch `^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,9})?(Z|[+]00:00)$` (printf `%v` .event_time)) (regexMatch `^[A-Fa-f0-9]{1,64}$` (printf `%v` .session)) (regexMatch `^[A-Fa-f0-9:.]{1,45}$` (printf `%v` .source)) }}" +
+      "{\"event_type\":{{printf `%q` $e}},\"event_timestamp\":{{printf `%q` .event_time}},\"session\":{{printf `%q` .session}},\"src_ip\":{{printf `%q` .source}},\"hosting_provider\":\"digitalocean\",\"honeypot_type\":\"cowrie\",\"protocol\":\"ssh\",\"schema_version\":3" +
+      "{{ if eq $e `cowrie.session.connect` }}{{ if regexMatch `^[0-9]{1,5}$` (printf `%v` .src_port) }},\"src_port\":{{ printf `%v` .src_port }}{{ end }}{{ if regexMatch `^[0-9]{1,5}$` (printf `%v` .dst_port) }},\"dst_port\":{{ printf `%v` .dst_port }}{{ end }}{{ end }}" +
+      "{{ if and (eq $e `cowrie.client.kex`) (regexMatch `^[a-f0-9]{32}$` (printf `%v` .hassh)) }},\"hassh\":\"{{ .hassh }}\"{{ end }}" +
+      "{{ if and (regexMatch `^cowrie[.]session[.]file_` $e) (regexMatch `^[a-f0-9]{64}$` (printf `%v` .sha256)) }},\"sha256\":\"{{ .sha256 }}\"{{ end }}" +
+      "{{ $t := or .text `` }}{{ if eq $e `cowrie.command.input` }},\"command\":{{ toJson $t }}{{ else if $t }}" +
+      ",{{ if regexMatch `^cowrie[.]login[.]` $e }}\"username\"{{ else if eq $e `cowrie.client.version` }}\"client_version\"{{ else if and (ne $e `cowrie.session.file_upload`) .url }}\"url\"{{ else }}\"filename\"{{ end }}:{{ toJson $t }}{{ end }}}" +
+      "{{ else }}discarded_event{{ end }}"
+  }
+  stage.drop {
+    source = "safe"
+    value = "discarded_event"
+    drop_counter_reason = "outside_pilot_schema"
+  }
+  stage.timestamp {
+    source = "event_time"
+    format = "RFC3339Nano"
+    action_on_failure = "skip"
+    action_on_duplicate_timestamp = "fudge"
+  }
+  stage.output {
+    source = "safe"
+  }
+  // Final full-line check also rejects the original input if a template stage fails.
+  stage.match {
+    selector = `{job="cowrie"} !~ "^[{]\"event_type\":\"cowrie[.](session[.](connect|closed|file_upload|file_download([.]failed)?)|client[.](version|kex)|login[.](success|failed)|command[.]input)\",\"event_timestamp\":\"[0-9TZ:.+\\-]+\",\"session\":\"[A-Fa-f0-9]{1,64}\",\"src_ip\":\"[A-Fa-f0-9:.]{1,45}\",\"hosting_provider\":\"digitalocean\",\"honeypot_type\":\"cowrie\",\"protocol\":\"ssh\",\"schema_version\":3(,\"(src|dst)_port\":[0-9]{1,5}){0,2}(,\"hassh\":\"[a-f0-9]{32}\")?(,\"sha256\":\"[a-f0-9]{64}\")?(,\"(command|username|client_version|url|filename)\":\"([^\"\\\\\\x00-\\x1f]|\\\\([\"\\\\/bfnrt]|u[0-9A-Fa-f]{4}))*\")?[}]$"`
+    action = "drop"
+    drop_counter_reason = "redaction_output_invalid"
+  }
+}
+
+loki.source.file "health" {
+  targets = [{ __path__ = "/health/health.jsonl", job = "pilot-health", sensor_id = sys.env("SENSOR_ID") }]
+  file_match {
+    enabled = true
+    sync_period = "2s"
+  }
+  forward_to = [loki.write.local.receiver]
+}
+
+loki.source.file "opencanary" {
+  targets = [{
+    __path__ = "/canary/events.jsonl",
+    job = "opencanary",
+    sensor_id = sys.env("SENSOR_ID"),
+  }]
+  file_match {
+    enabled = true
+    sync_period = "2s"
+  }
+  forward_to = [loki.process.opencanary.receiver]
+}
+
+loki.process "opencanary" {
+  forward_to = [loki.write.local.receiver]
+  stage.drop {
+    longer_than = "16KB"
+    drop_counter_reason = "raw_line_too_long"
+  }
+  stage.json {
+    drop_malformed = true
+    expressions = {
+      source = "src_host",
+      event_type = "logtype",
+      src_port = "src_port",
+      dst_port = "dst_port",
+      path = "logdata.PATH",
+      user_agent = "logdata.USERAGENT",
+      username = "logdata.USERNAME",
+      redis_command = "logdata.CMD",
+    }
+  }
+  stage.template {
+    source = "protocol"
+    template = "{{ $t := printf `%v` .event_type }}{{ if regexMatch `^300[0-3]$` $t }}http{{ else if regexMatch `^(8001|9003)$` $t }}mysql{{ else if regexMatch `^900[12]$` $t }}mssql{{ else if eq $t `14001` }}rdp{{ else if eq $t `17001` }}redis{{ end }}"
+  }
+  stage.template {
+    source = "details"
+    // Passwords and Redis arguments are never read from the source event.
+    template = "{{ range $name, $value := dict `path` .path `user_agent` .user_agent `username` .username }}{{ if and (kindIs `string` $value) $value }}{{ $text := trunc 2048 $value }}" +
+      "{{ $text = regexReplaceAll `(?i)([a-z][a-z0-9+.-]*://)[^\\s/@]+@` $text `${1}[REDACTED]@` }}" +
+      "{{ $text = regexReplaceAll `(?i)((?:pass(?:word|wd)?|pwd|token|secret|api[_-]?key|access[_-]?key)(?:=|:|/|%3d|%3a))[^\\s;&/]+` $text `${1}[REDACTED]` }}" +
+      "{{ $text = regexReplaceAll `\\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[A-Z0-9]{16}|sk_(?:live|test)_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{10,})\\b` $text `[REDACTED]` }}" +
+      ",{{ printf `%q` $name }}:{{ toJson (trunc 512 $text) }}{{ end }}{{ end }}" +
+      "{{ $command := printf `%v` .redis_command }}{{ if and (eq (or .protocol ``) `redis`) (regexMatch `^[A-Za-z][A-Za-z0-9 ._-]{0,31}$` $command) }},\"redis_command\":{{ printf `%q` (upper $command) }}{{ end }}"
+  }
+  stage.template {
+    source = "safe"
+    template = "{{ if and .protocol (regexMatch `^[A-Fa-f0-9:.]{1,45}$` (printf `%v` .source)) }}{\"src_ip\":{{printf `%q` .source}},\"event_type\":{{printf `%q` (printf `%v` .event_type)}},\"honeypot_type\":\"opencanary\",\"protocol\":{{printf `%q` .protocol}},\"schema_version\":2{{ if regexMatch `^[0-9]{1,5}$` (printf `%v` .src_port) }},\"src_port\":{{ printf `%v` .src_port }}{{ end }}{{ if regexMatch `^[0-9]{1,5}$` (printf `%v` .dst_port) }},\"dst_port\":{{ printf `%v` .dst_port }}{{ end }}{{ or .details `` }}}{{ else }}discarded_event{{ end }}"
+  }
+  stage.labels {
+    values = { protocol = "protocol" }
+  }
+  stage.output {
+    source = "safe"
+  }
+  stage.match {
+    selector = `{job="opencanary"} !~ "^[{]\"src_ip\":\"[A-Fa-f0-9:.]{1,45}\",\"event_type\":\"(300[0-3]|8001|900[1-3]|14001|17001)\",\"honeypot_type\":\"opencanary\",\"protocol\":\"(http|mysql|mssql|redis|rdp)\",\"schema_version\":2(,\"(src|dst)_port\":[0-9]{1,5}){0,2}(,\"(path|user_agent|username|redis_command)\":\"([^\"\\\\\\x00-\\x1f]|\\\\([\"\\\\/bfnrt]|u[0-9A-Fa-f]{4}))*\")*[}]$"`
+    action = "drop"
+    drop_counter_reason = "canary_redaction_output_invalid"
+  }
+}

@@ -1,0 +1,144 @@
+name: aethyrtrap
+
+x-start-permit: &start-permit
+  type: bind
+  source: ${PILOT_PERMIT_DIR:?set the guarded runtime permit path}
+  target: /run/pilot-start-permit
+  read_only: true
+  bind:
+    create_host_path: false
+
+x-restrictions: &restrictions
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  read_only: true
+  restart: "on-failure:5"
+  pids_limit: 96
+  tmpfs: ["/tmp:size=16m,mode=1777,noexec,nosuid,nodev"]
+  logging:
+    driver: local
+    options:
+      max-size: "5m"
+      max-file: "2"
+
+services:
+  cowrie:
+    <<: *restrictions
+    image: cowrie/cowrie:3.1.12@sha256:2b99ade777711b59968144b65c2e51b2da0b79734faeec93b16d9cea11872248
+    platform: linux/amd64
+    user: "999:999"
+    network_mode: none
+    # The tmpfs masks the image's writable directory skeleton.
+    command:
+      - -c
+      - |
+        import os, sys
+        for path in ("var/log/cowrie", "var/lib/cowrie", "var/run"):
+            os.makedirs(path, exist_ok=True)
+        os.execv(sys.executable, [sys.executable, "/cowrie/cowrie-env/bin/twistd",
+                                 "-n", "--umask=0022", "--pidfile=", "cowrie"])
+    mem_limit: 192m
+    cpus: 0.30
+    logging: {driver: none}
+    volumes:
+      - *start-permit
+      - cowrie-etc:/cowrie/cowrie-git/etc
+      - spool:/cowrie/cowrie-git/var
+      - ./stack/cowrie.cfg:/cowrie/cowrie-git/etc/cowrie.cfg:ro
+      - type: bind
+        source: ${STACK_STATE_DIR:?set an absolute stack state directory}/quarantine
+        target: /quarantine
+        bind: {create_host_path: false}
+    healthcheck:
+      test: ["CMD", "/cowrie/cowrie-env/bin/python3", "-c", "from pathlib import Path; assert any(row.split()[1:4:2] == ['0100007F:08AE', '0A'] for row in Path('/proc/net/tcp').read_text().splitlines()[1:])"]
+      interval: 60s
+      timeout: 4s
+      retries: 3
+      start_period: 30s
+
+  alloy:
+    <<: *restrictions
+    image: grafana/alloy:v1.22.0@sha256:9acc2529bc1edb7f5b2bd801dd8334ebc80c158e3a9e5526ecd7c9a273d43189
+    user: "473:473"
+    group_add: ["999"]
+    mem_limit: 192m
+    cpus: 0.25
+    command: [run, --disable-reporting, --storage.path=/data, --server.http.listen-addr=127.0.0.1:12345, /etc/alloy/config]
+    environment:
+      SENSOR_ID: "${SENSOR_ID:-sensor-1}"
+      SENSOR_REGION: "${SENSOR_REGION:-ams3}"
+    volumes:
+      - *start-permit
+      - ${STACK_STATE_DIR:?set an absolute stack state directory}/alloy:/data
+      - spool:/spool:ro
+      - ./stack/config.alloy:/etc/alloy/config/events.alloy:ro
+      - ./stack/loki-local.alloy:/etc/alloy/config/write.alloy:ro
+      - ${HEALTH_DIR:?set an absolute health directory}:/health:ro
+    networks: [ingest]
+
+  loki:
+    <<: *restrictions
+    image: grafana/loki:3.7.11@sha256:4c86f2ad5003304c8da84d29da2279b04eb999d716f8089c88e4fa4a44b0781e
+    user: "10001:10001"
+    mem_limit: 768m
+    cpus: 0.65
+    command: [-config.file=/etc/loki/pilot.yaml]
+    volumes:
+      - *start-permit
+      - ${STACK_STATE_DIR:?set an absolute stack state directory}/loki:/loki
+      - ./stack/loki.yaml:/etc/loki/pilot.yaml:ro
+    networks: [ingest, query]
+
+  grafana:
+    <<: *restrictions
+    image: grafana/grafana:13.4.0@sha256:39ea0b320e028714b493a24fe8b3fc6223bbced72c3af22016fa485e74c0d2f5
+    platform: linux/amd64
+    user: "472:0"
+    mem_limit: 512m
+    cpus: 0.50
+    pids_limit: 192
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
+    environment:
+      GOMAXPROCS: "2"
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_password
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_PUBLIC_DASHBOARDS_ENABLED: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      GF_PLUGINS_PLUGIN_ADMIN_ENABLED: "false"
+      GF_LOG_MODE: console
+    secrets: [grafana_password]
+    volumes:
+      - *start-permit
+      - ${STACK_STATE_DIR:?set an absolute stack state directory}/grafana:/var/lib/grafana
+      - ./stack/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./stack/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./stack/grafana/dashboards:/dashboards:ro
+    networks: [query, dashboard]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+
+networks:
+  ingest: {internal: true}
+  query: {internal: true}
+  dashboard: {}
+
+volumes:
+  cowrie-etc:
+  spool:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=32m,nr_inodes=1024,uid=999,gid=999,mode=0750,noexec,nodev,nosuid"
+
+secrets:
+  grafana_password:
+    file: "${GRAFANA_PASSWORD_FILE:?set an absolute path to the owner-provided password file}"

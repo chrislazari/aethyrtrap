@@ -1,0 +1,7 @@
+.terraform/
+*.tfplan
+*.tfstate*
+*.tfvars
+crash.log
+.env
+__pycache__/

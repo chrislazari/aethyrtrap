@@ -1,0 +1,7 @@
+{
+  "repository": "OWNER/REPOSITORY",
+  "operator_id": "GITHUB_NUMERIC_USER_ID",
+  "installation_id": "INSTALLATION_ID",
+  "state_bucket": "aethyrtrap-state-UNIQUE_SUFFIX",
+  "ssh_public_keys": ["ssh-ed25519 PUBLIC_KEY"]
+}

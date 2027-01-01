@@ -1,0 +1,18 @@
+[Unit]
+Description=AethyrTrap guarded closed pilot
+Requires=docker.service
+After=docker.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/aethyrtrap
+EnvironmentFile=/opt/aethyrtrap/.env
+ExecStart=/opt/aethyrtrap/scripts/pilot-guard.sh start
+ExecStop=/opt/aethyrtrap/scripts/pilot-guard.sh stop
+TimeoutStartSec=350
+TimeoutStopSec=150
+
+[Install]
+WantedBy=multi-user.target

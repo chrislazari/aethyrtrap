@@ -1,0 +1,11 @@
+[Unit]
+Description=AethyrTrap disk safeguard and heartbeat
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/aethyrtrap
+EnvironmentFile=/opt/aethyrtrap/.env
+ExecStart=/opt/aethyrtrap/scripts/pilot-guard.sh check
+TimeoutStartSec=150

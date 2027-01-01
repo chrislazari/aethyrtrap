@@ -1,0 +1,8 @@
+loki.write "local" {
+  external_labels = { region = sys.env("SENSOR_REGION") }
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+    batch_size = "32KiB"
+    max_backoff_retries = 4
+  }
+}
