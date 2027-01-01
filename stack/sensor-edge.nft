@@ -1,0 +1,11 @@
+table inet honeypot_edge {
+  chain from_sensor_to_host {
+    type filter hook input priority -10; policy accept;
+    iifname "hp-sensor" drop
+  }
+  chain from_sensor_to_network {
+    type filter hook forward priority -10; policy accept;
+    iifname "hp-sensor" oifname != "hp-sensor" meta nfproto ipv4 meta l4proto tcp ct state established ct direction reply ct status dnat return
+    iifname "hp-sensor" drop
+  }
+}

@@ -1,0 +1,11 @@
+services:
+  loki:
+    command: [-config.file=/etc/loki/spaces.yaml, -config.expand-env=true]
+    env_file:
+      - ${LOKI_SPACES_ENV_FILE:-/etc/aethyrtrap/loki-spaces.env}
+    volumes:
+      - ./stack/loki-spaces.yaml:/etc/loki/spaces.yaml:ro
+    networks: [ingest, query, object-store]
+
+networks:
+  object-store: {}

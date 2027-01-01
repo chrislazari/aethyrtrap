@@ -1,0 +1,65 @@
+services:
+  cowrie:
+    profiles: [ssh]
+    network_mode: !reset null
+    networks: [sensor-edge]
+    dns: [127.0.0.1]
+    ports: ["0.0.0.0:22:2222"]
+    volumes:
+      - ./stack/cowrie-public.cfg:/cowrie/cowrie-git/etc/cowrie.cfg:ro
+    healthcheck:
+      test: ["CMD", "/cowrie/cowrie-env/bin/python3", "-c", "from pathlib import Path; assert any(row.split()[1:4:2] == ['00000000:08AE', '0A'] for row in Path('/proc/net/tcp').read_text().splitlines()[1:])"]
+
+  opencanary:
+    image: thinkst/opencanary@sha256:1d0ad9d413401cf32bfa7f602555748a4a44daea290ebd7ec6752f8278a1e1f3
+    platform: linux/amd64
+    user: "998:999"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    restart: "on-failure:5"
+    pids_limit: 64
+    tmpfs: ["/tmp:size=16m,mode=1777,noexec,nosuid,nodev"]
+    logging: {driver: none}
+    environment:
+      HOME: /tmp
+      PYTHONDONTWRITEBYTECODE: "1"
+    entrypoint: ["/bin/sh", "-ec"]
+    command: ['exec twistd -n -o -y "$$(dirname "$$(command -v opencanaryd)")/opencanary.tac" --pidfile=']
+    mem_limit: 128m
+    cpus: 0.20
+    dns: [127.0.0.1]
+    networks: [sensor-edge]
+    ports: ["0.0.0.0:80:8080", "0.0.0.0:1433:1433", "0.0.0.0:3306:3306", "0.0.0.0:3389:3389", "0.0.0.0:6379:6379"]
+    volumes:
+      - type: bind
+        source: ${PILOT_PERMIT_DIR:?}
+        target: /run/pilot-start-permit
+        read_only: true
+        bind: {create_host_path: false}
+      - ${STACK_STATE_DIR:?}/opencanary.conf:/etc/opencanaryd/opencanary.conf:ro
+      - canary-spool:/canary
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json; from pathlib import Path; c=json.loads(Path('/etc/opencanaryd/opencanary.conf').read_text()); ports={int(r.split()[1].split(':')[1],16) for r in Path('/proc/net/tcp').read_text().splitlines()[1:] if r.split()[3]=='0A'}; assert all(c[k[:-7]+'port'] in ports for k in c if k.endswith('.enabled') and c[k])"]
+      interval: 30s
+      timeout: 4s
+      retries: 4
+
+  alloy:
+    volumes:
+      - canary-spool:/canary:ro
+
+networks:
+  sensor-edge:
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.name: hp-sensor
+      com.docker.network.bridge.enable_icc: "false"
+
+volumes:
+  canary-spool:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=16m,nr_inodes=128,uid=998,gid=999,mode=0750,noexec,nodev,nosuid"

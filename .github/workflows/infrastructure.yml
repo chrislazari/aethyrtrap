@@ -1,0 +1,77 @@
+name: AethyrTrap infrastructure
+run-name: AethyrTrap infrastructure · ${{ inputs.operation }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Infrastructure or one-time backend operation
+        required: true
+        type: choice
+        options:
+          - plan
+          - apply
+          - destroy
+          - enable-versioning
+      public_sensor_ports:
+        description: JSON array of TCP sensor ports as strings. Use [] to close public ingress.
+        default: '[]'
+        type: string
+      confirmation:
+        description: Exact confirmation from DEPLOYMENT.md (leave blank for plan)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aethyrtrap-infrastructure
+  cancel-in-progress: false
+
+jobs:
+  # Runs first without an environment, so a refused dispatch never reaches deployment credentials.
+  authorize:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor == github.triggering_actor &&
+      github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      OPERATION: ${{ inputs.operation }}
+      CONFIRMATION: ${{ inputs.confirmation }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: bash scripts/pipeline-authorize.sh
+
+  lifecycle:
+    needs: authorize
+    environment: aethyrtrap-${{ inputs.operation }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      OPERATION: ${{ inputs.operation }}
+      CONFIRMATION: ${{ inputs.confirmation }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: bash scripts/pipeline-authorize.sh
+      - if: inputs.operation != 'enable-versioning'
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd
+        with:
+          terraform_version: 1.17.2
+          terraform_wrapper: false
+      - name: Run authorised operation
+        env:
+          TF_VAR_public_sensor_ports: "${{ inputs.public_sensor_ports || '[]' }}"
+          DIGITALOCEAN_TOKEN: ${{ secrets.DIGITALOCEAN_TOKEN }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.SPACES_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.SPACES_SECRET_ACCESS_KEY }}
+        run: bash scripts/infra-pipeline.sh

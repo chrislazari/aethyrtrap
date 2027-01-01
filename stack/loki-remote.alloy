@@ -1,0 +1,12 @@
+loki.write "local" {
+  external_labels = { region = sys.env("SENSOR_REGION") }
+  endpoint {
+    url = sys.env("LOKI_PUSH_URL")
+    basic_auth {
+      username = sys.env("LOKI_PUSH_USERNAME")
+      password_file = "/run/ingest-password"
+    }
+    batch_size = "32KiB"
+    max_backoff_retries = 4
+  }
+}

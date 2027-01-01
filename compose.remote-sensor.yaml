@@ -1,0 +1,12 @@
+services:
+  alloy:
+    environment:
+      LOKI_PUSH_URL: ${LOKI_PUSH_URL:?set the HTTPS ingestion URL}
+      LOKI_PUSH_USERNAME: ${LOKI_PUSH_USERNAME:?set the remote sensor username}
+    volumes:
+      - /etc/aethyrtrap/ingest-password:/run/ingest-password:ro
+      - ./stack/loki-remote.alloy:/etc/alloy/config/write.alloy:ro
+    networks: [remote-uplink]
+
+networks:
+  remote-uplink: {}
